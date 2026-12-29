@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 ## A wrapper script to transcode video files to H264 in MKV format, using
 ## ffmpeg. Audio may be transcoded to aac (with optional loudness normalization)
-## or copied (passthrough). Uses tqdm to display live overall (duration-based)
-## and per-file transcoding progress, with ANSI terminal coloring.
+## or copied (passthrough). Optional HDR-to-SDR tone mapping is supported via
+## zscale/tonemap. Uses tqdm to display live overall (duration-based) and
+## per-file transcoding progress, with ANSI terminal coloring.
 ##
 ## Amaury Pupo Merino
 ## amaury.pupo@gmail.com
@@ -252,12 +253,14 @@ class Video:
         postfix,
         threads,
         normalize_audio=False,
+        tonemap=False,
     ):
         if self.__in_ok:
             self.__preset = preset
             self.__CRF = str(crf)
             self.__audio_codec = audio_codec
             self.__normalize_audio = normalize_audio
+            self.__tonemap = tonemap
             self.__max_audio_channels = self.__get_max_audio_channels()
             self.__aac_audio_bitrate = str(self.__max_audio_channels * aac_audio_bitrate_per_channel) + 'k'
             self.__ffmpeg_output_ext = '.mkv'
@@ -289,6 +292,26 @@ class Video:
                 "-pix_fmt",
                 "yuv420p",
             ]
+
+            if self.__tonemap:
+                tonemap_filter = (
+                    "zscale=t=linear:npl=100,"
+                    "format=gbrpf32le,"
+                    "zscale=p=bt709,"
+                    "tonemap=tonemap=hable:desat=0,"
+                    "zscale=t=bt709:m=bt709:r=tv,"
+                    "format=yuv420p"
+                )
+                cmd_line_list += [
+                    "-vf",
+                    tonemap_filter,
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-colorspace",
+                    "bt709",
+                ]
 
             if self.__audio_codec == "copy":
                 if self.__normalize_audio:
@@ -558,6 +581,7 @@ def run_script():
         description=(
             "A wrapper script to transcode video files to H264 in MKV format, using ffmpeg. "
             "Audio may be transcoded to aac (with optional loudness normalization) or copied (passthrough). "
+            "Optional HDR-to-SDR tone mapping is available via zscale/tonemap. "
             "All internal subtitles are copied. Metadata is preserved."
         )
     )
@@ -604,6 +628,15 @@ def run_script():
         help=(
             'Normalize audio loudness using FFmpeg loudnorm filter (I=-16 LUFS, TP=-1.5 dBTP, LRA=11 LU) '
             '[default: %(default)s]. Only applies when --audio-codec is aac.'
+        ),
+    )
+    parser.add_argument(
+        '-m', '--tonemap',
+        action='store_true',
+        default=False,
+        help=(
+            'Apply HDR-to-SDR tone mapping using FFmpeg zscale and hable tonemap filters, '
+            'converting output to BT.709 [default: %(default)s]. Requires FFmpeg built with libzimg.'
         ),
     )
     parser.add_argument(
@@ -698,6 +731,7 @@ def run_script():
                     args.filename_postfix,
                     args.threads,
                     args.normalize_audio,
+                    args.tonemap,
                 )
 
                 status = video.transcode(
