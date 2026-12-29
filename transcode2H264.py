@@ -629,7 +629,7 @@ def run_script():
     parser.add_argument(
         '-v', '--version',
         action='version',
-        version='5.1.0',
+        version='4.0.0',
         help="Show program's version number and exit.",
     )
 
