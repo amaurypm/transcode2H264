@@ -1,517 +1,728 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-## A wrapper script to transcode video files to H264, AAC in MKV format, using
-## ffmpeg and mkvmerge.
+## A wrapper script to transcode video files to H264 in MKV format, using
+## ffmpeg. Audio may be transcoded to aac (with optional loudness normalization)
+## or copied (passthrough). Uses tqdm to display live overall (duration-based)
+## and per-file transcoding progress, with ANSI terminal coloring.
 ##
 ## Amaury Pupo Merino
 ## amaury.pupo@gmail.com
-## February 2013
-## Modified at May 2014
-## Ported to python3 in November 2016.
 ##
-## This small piece of code is released under GPL v3.
+## This script is released under GPL v3.
 ##
 
 ## Importing modules
 import sys
 import os
 import time
+import math
 import random
 import subprocess
-import gettext
 import string
+import argparse
+from tqdm import tqdm
 
-## Setting internationalization
-localedir = os.path.join(os.path.abspath(os.path.dirname(os.path.realpath(__file__))), 'locale')
 
-translate = gettext.translation('transcode2H264', localedir, fallback=True)
+## Terminal color helpers
+def _supports_color(stream=None):
+    """Return True if ANSI color codes should be emitted for the target stream."""
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM") == "dumb":
+        return False
+    target = sys.stdout if stream is None else stream
+    return hasattr(target, "isatty") and target.isatty()
 
-_ = translate.gettext
 
-def i18n_text_argparse(text):
-    text = text.replace("usage", _("usage"))
-    text = text.replace("positional arguments", _("positional arguments"))
-    text = text.replace("optional arguments", _("optional arguments"))
-    #text = text.replace("show this help message and exit",
-    #                    _("show this help message and exit"))
-    text = text.replace("error", _("error"))
-    text = text.replace("the following arguments are required",
-                        _("the following arguments are required"))
-    text = text.replace("unrecognized arguments",
-                        _("unrecognized arguments"))
-    text = text.replace("too few arguments",
-                        _("too few arguments"))
-    #text = text.replace("show program's version number and exit", 
-    #        _("show program's version number and exit")) # Internationalization does not work with this message. I don't know why.
-    text = text.replace("expected one argument",_("expected one argument"))
-    return text
+_STDOUT_COLOR = _supports_color(sys.stdout)
+_STDERR_COLOR = _supports_color(sys.stderr)
 
-gettext.gettext = i18n_text_argparse
+_ANSI = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "magenta": "\033[35m",
+    "cyan": "\033[36m",
+    "bold_red": "\033[1;31m",
+    "bold_green": "\033[1;32m",
+    "bold_yellow": "\033[1;33m",
+    "bold_cyan": "\033[1;36m",
+}
 
-import argparse ## Need to be imported after the previous declarations, to allow argparse text be translated.
+
+def colorize(text, style, stream=None):
+    """Wrap text in ANSI SGR codes when the target stream supports color."""
+    enabled = _STDERR_COLOR if stream is sys.stderr else (_STDOUT_COLOR if stream is None else _supports_color(stream))
+    if not enabled or style not in _ANSI:
+        return text
+    return f"{_ANSI[style]}{text}{_ANSI['reset']}"
+
+
+def _tqdm_write(text, style=None):
+    """Write a colored line through tqdm without corrupting active progress bars."""
+    tqdm.write(colorize(text, style) if style else text)
+
+
+## Helper functions
+def _parse_progress_seconds(line):
+    """Parse elapsed output time in seconds from ffmpeg -progress pipe:1 output."""
+    key, _, val = line.strip().partition("=")
+    if key in ("out_time_us", "out_time_ms") and val.isdigit():
+        # FFmpeg historically emits microseconds under both out_time_us and out_time_ms
+        return int(val) / 1_000_000.0
+    return None
 
 
 ## Classes
 class Video:
-    """Contains actual and proposed video information, and can transforme itself.
-    
-    """
-    def __init__(self,filename):
-        self.__in_filename=filename       
-        self.__in_ok=False
-        self.__in_duration=None
-        self.__avlang = None
-        self.__preset=None        
-        self.__CRF=None
-        self.__ext_sub_files=[] # Now a list, for more than one sub files. This files are always kept.
-        self.__int_sub_files=[] # Now a list, for more than one sub files. This files are removed after the script is completed.
-        self.__sub_charsets={} # Now a dictionary, with each subfile as a key.
-        self.__sub_exts=['.srt','.ass','.ssa','.txt']        
-        self.__default_avlang='eng'
-        self.__default_slang='spa'        
-        self.__slangs = {} # To support multiple subtitles.
-        self.__ffmpeg_output_ext='.mkv'
-        self.__ffmpeg_output_postfix='_tmp_' + random_string(10)
-        self.__ffmpeg_output=os.path.splitext(self.__in_filename)[0]+self.__ffmpeg_output_postfix+self.__ffmpeg_output_ext
-        self.__replace_original=False
-        self.__output_postfix=None
-        self.__threads=None
-        self.__crop_data=None
-        self.__get_input_data()
+    """Contains actual and proposed video information, and can transform itself."""
 
-    def __get_input_data(self):
+    def __init__(self, filename):
+        self.__in_filename = filename
+        self.__in_ok = False
+        self.__transcoding_options_set = False
+        self.__check_input_file()
+
+    def __check_input_file(self):
+        """Check if input is a proper video file."""
+        self.__in_ok = False
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-analyzeduration",
+                    "100M",
+                    "-probesize",
+                    "100M",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    self.__in_filename,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if "video" in result.stdout:
+                self.__in_ok = True
+
+        except subprocess.CalledProcessError as e:
+            _tqdm_write(f"Command failed with error: {e}", "bold_red")
+            if e.stderr:
+                _tqdm_write(f"Standard Error: {e.stderr}", "red")
+
+        except FileNotFoundError:
+            _tqdm_write("Error: The command was not found. Please check the command name and path.", "bold_red")
+
+        except Exception as e:
+            _tqdm_write(f"An unexpected error occurred: {e}", "bold_red")
+
+    def get_video_codec(self):
+        """Get the codec name of the first video stream."""
+        if not self.__in_ok:
+            return None
+
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    self.__in_filename,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return result.stdout.strip()
+
+        except Exception as e:
+            _tqdm_write(f"Error fetching video codec: {e}", "bold_red")
+            return None
+
+    def get_duration_seconds(self):
+        """Get the input video duration in seconds using ffprobe."""
+        if not self.__in_ok:
+            return None
+
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    self.__in_filename,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            val = result.stdout.strip()
+            if val and val != "N/A":
+                duration = float(val)
+                if duration > 0:
+                    return duration
+        except Exception:
+            pass
+
+        return None
+
+    def __get_max_audio_channels(self):
+        """Get the maximum number of channels in any of the audio streams."""
+        n_channels = 2
+
         if os.path.isfile(self.__in_filename):
-            #cmd_in_file,cmd_output_error_file=os.popen4("ffmpeg -i \"%s\"" % self.__in_filename) # Depecrated in Python3
-            #for line in cmd_output_error_file:   
-            cproc = subprocess.run(["ffmpeg", "-i", self.__in_filename], stdout = subprocess.DEVNULL, stderr = subprocess.PIPE, universal_newlines = True)
-            for line in cproc.stderr.split('\n'):
-                line=line.strip()
-                if ('Video' in line) and ('Stream' in line):
-                    if 'ansi' not in line:
-                        self.__in_ok=True
-                    
-                if ('Audio' in line) and ('Stream' in line):
-                    if '(' in line.split(':')[1]:
-                        self.__avlang = line.split(':')[1].split('(')[1].strip(')')
-                        if "unk" in self.__avlang.lower() or "und" in self.__avlang.lower():
-                            self.__avlang = None
-                    
-                if 'Duration' in line:
-                    duration_string=line.split(',')[0].split()[1]
-                    if not 'N/A' in duration_string:
-                        self.__in_duration=dstring2dint(duration_string)
+            try:
+                result = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-analyzeduration",
+                        "100M",
+                        "-probesize",
+                        "100M",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a",
+                        "-show_entries",
+                        "stream=channels",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        self.__in_filename,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                for line in result.stdout.split('\n'):
+                    line = line.strip()
+                    try:
+                        stream_n_channels = int(line)
+                        if stream_n_channels > n_channels:
+                            n_channels = stream_n_channels
+                    except ValueError:
+                        pass
+
+            except subprocess.CalledProcessError as e:
+                _tqdm_write(f"Command failed with error: {e}", "bold_red")
+                if e.stderr:
+                    _tqdm_write(f"Standard Error: {e.stderr}", "red")
+
+            except FileNotFoundError:
+                _tqdm_write("Error: The command was not found. Please check the command name and path.", "bold_red")
+
+            except Exception as e:
+                _tqdm_write(f"An unexpected error occurred: {e}", "bold_red")
+
+        return n_channels
 
     def is_ok(self):
-        """Returns true is video file exist and it is actually a video.
-        
-        """
+        """Returns True if video file exists and it is actually a video."""
         return self.__in_ok
-    
 
-    def __find_ext_subtitle(self):
+    def get_output_filename(self, postfix):
+        """Compute the expected output MKV filename for a given postfix."""
+        return os.path.splitext(self.__in_filename)[0] + postfix + '.mkv'
+
+    def set_transcoding_options(
+        self,
+        preset,
+        crf,
+        audio_codec,
+        aac_audio_bitrate_per_channel,
+        postfix,
+        threads,
+        normalize_audio=False,
+    ):
         if self.__in_ok:
-            subtitle_filename_root=os.path.splitext(self.__in_filename)[0]
-            for subtitle_extension in self.__sub_exts:
-                subtitle_filename=subtitle_filename_root+subtitle_extension
-                if os.path.isfile(subtitle_filename):
-                    self.__ext_sub_files.append(subtitle_filename)
-                    return
-
-    def __try_to_convert_sub_to_srt(self):
-        for sub_file in self.__sub_files:
-            subtitle_filename_root,subtitle_filename_ext=os.path.splitext(sub_file)
-            
-            if subtitle_filename_ext == '.srt':
-                continue
-            
-            srt_sub_file=ass2srt(sub_file)
-            if srt_sub_file:
-                self.__int_sub_files.append(srt_sub_file)   
-                
-    def set_transcoding_options(self,preset,crf,replace_original,avlang,slang,postfix,threads,auto_crop):
-        if self.__in_ok:
-            self.__preset = preset			
-            self.__CRF = crf
-            self.__find_ext_subtitle()
-            self.__find_int_subtitles()
-
-            self.__replace_original = replace_original            
-            self.__default_avlang = avlang
-            self.__default_slang = slang
-##            self.__sub_exts.append(extra_sub_ext)
+            self.__preset = preset
+            self.__CRF = str(crf)
+            self.__audio_codec = audio_codec
+            self.__normalize_audio = normalize_audio
+            self.__max_audio_channels = self.__get_max_audio_channels()
+            self.__aac_audio_bitrate = str(self.__max_audio_channels * aac_audio_bitrate_per_channel) + 'k'
+            self.__ffmpeg_output_ext = '.mkv'
             self.__output_postfix = postfix
+            self.__ffmpeg_output = os.path.splitext(self.__in_filename)[0] + self.__output_postfix + self.__ffmpeg_output_ext
             self.__threads = threads
-            if auto_crop:
-                sys.stdout.write(_('Finding crop dimensions...'))
-                sys.stdout.flush()
-                self.__get_crop_data()
-                
             self.__transcoding_options_set = True
-            
-    def __find_int_subtitles(self):
-            n = 1
-            in_filename_root,in_filename_ext=os.path.splitext(self.__in_filename)
-            if in_filename_ext == '.mkv':
-                for line in os.popen("mkvmerge -i \"{}\" -F verbose-text".format(self.__in_filename)):
-                    if 'subtitles' in line:
-                        track_id=int(line.strip().split(":")[0].split()[-1])
-                        sub_type=line.strip().split('(')[1].split(")")[0]
-                        slang = line[line.index("language:"):].split(':')[1].split()[0]
-                        if slang:
-                            if "unk" in slang.lower() or "und" in slang.lower():
-                                    slang = None
 
-                        sub_ext='.srt'
-                        if sub_type in ['ASS','SSA', 'SubStationAlpha']:
-                            sub_ext='.ass'
-                            
-                        #while(os.path.isfile(in_filename_root+"_"+str(n)+sub_ext)):
-                        #    n+=1
-                            
-                        sub_filename = in_filename_root + "_tmp_" + random_string(10) + sub_ext
-                            
-                        os.system("mkvextract tracks \"{}\" {:d}:\"{}\"".format(self.__in_filename, track_id, sub_filename))
-                        
-                        self.__int_sub_files.append(sub_filename)
-                        
-                        if slang:
-                            self.__slangs[sub_filename] = slang
-                        
-                        
-    def transcode(self):
+    def transcode(self, bar_position=1, total_pbar=None, known_duration=None):
         if self.__transcoding_options_set:
-            cmd_line='ffmpeg -i \"{}\" -c:v libx264 -preset {} -crf {:d}'.format(self.__in_filename, self.__preset, self.__CRF)
-            if self.__crop_data:
-                cmd_line+=' -vf crop={}'.format(self.__crop_data)
-                
-            cmd_line+=' -acodec aac -ar 48k -ab 192k -strict experimental -max_muxing_queue_size 9999 -sn -threads {:d} -y \"{}\"'.format(self.__threads, self.__ffmpeg_output)
-            sys.stdout.write('> {}\n'.format(cmd_line))
-            exit_code=os.system(cmd_line)
-            
-            if not exit_code:
-                if not self.__create_complete_mkv():
+            # Check if output file already exists
+            if os.path.exists(self.__ffmpeg_output):
+                return "exists"
+
+            cmd_line_list = [
+                "ffmpeg",
+                "-analyzeduration",
+                "100M",
+                "-probesize",
+                "100M",
+                "-i",
+                self.__in_filename,
+                "-c:v",
+                "libx264",
+                "-preset",
+                self.__preset,
+                "-crf",
+                self.__CRF,
+                "-pix_fmt",
+                "yuv420p",
+            ]
+
+            if self.__audio_codec == "copy":
+                if self.__normalize_audio:
+                    _tqdm_write(
+                        f"WARNING: Audio normalization requested for '{self.__in_filename}', "
+                        "but --audio-codec is set to 'copy'. Proceeding without audio normalization.",
+                        "yellow",
+                    )
+                cmd_line_list += ["-c:a", "copy"]
+
+            elif self.__audio_codec == "aac":
+                cmd_line_list += ["-c:a", "aac", "-b:a", "{}".format(self.__aac_audio_bitrate)]
+                if self.__normalize_audio:
+                    cmd_line_list += ["-filter:a", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+
+            cmd_line_list += ["-c:s", "copy", "-map", "0"]
+
+            if self.__threads > 0:
+                cmd_line_list += ["-threads", str(self.__threads)]
+
+            # Suppress verbose ffmpeg banner/stats and emit structured progress to stdout
+            cmd_line_list += [
+                "-nostats",
+                "-loglevel",
+                "error",
+                "-progress",
+                "pipe:1",
+                "-n",
+                self.__ffmpeg_output,
+            ]
+
+            _tqdm_write(" ".join(cmd_line_list), "cyan")
+
+            duration = known_duration if known_duration is not None else self.get_duration_seconds()
+            display_duration = int(math.ceil(duration)) if duration is not None else None
+            last_sec = 0
+
+            try:
+                with subprocess.Popen(
+                    cmd_line_list,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                ) as process:
+                    with tqdm(
+                        total=display_duration,
+                        desc=os.path.basename(self.__ffmpeg_output),
+                        unit="s",
+                        position=bar_position,
+                        dynamic_ncols=True,
+                        leave=False,
+                        colour="blue",
+                        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}s [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
+                    ) as pbar:
+                        if process.stdout is not None:
+                            for line in process.stdout:
+                                line = line.strip()
+                                if line.startswith("speed="):
+                                    speed = line.split("=", 1)[1].strip()
+                                    if speed:
+                                        pbar.set_postfix_str(speed, refresh=False)
+                                    continue
+
+                                pos = _parse_progress_seconds(line)
+                                if pos is not None:
+                                    # Round up to whole seconds so the displayed count has fixed width
+                                    pos_sec = int(math.ceil(pos))
+                                    if display_duration is not None and pos_sec > display_duration:
+                                        pos_sec = display_duration
+                                    if pos_sec > last_sec:
+                                        delta = pos_sec - last_sec
+                                        pbar.update(delta)
+                                        if total_pbar is not None:
+                                            total_pbar.update(delta)
+                                        last_sec = pos_sec
+
+                                if line == "progress=end" and display_duration is not None:
+                                    remaining = display_duration - last_sec
+                                    if remaining > 0:
+                                        pbar.update(remaining)
+                                        if total_pbar is not None:
+                                            total_pbar.update(remaining)
+                                        last_sec = display_duration
+
+                        stderr_out = process.stderr.read() if process.stderr is not None else ""
+                        returncode = process.wait()
+
+                if returncode != 0:
+                    # Ensure total bar reflects completion of the attempted file's duration on error
+                    if total_pbar is not None and display_duration is not None and last_sec < display_duration:
+                        total_pbar.update(display_duration - last_sec)
+                    _tqdm_write(f"ERROR: ffmpeg exited with code {returncode} for '{self.__in_filename}'.", "bold_red")
+                    if stderr_out.strip():
+                        _tqdm_write(stderr_out.strip(), "red")
                     return False
-                
-                if self.__replace_original:
-                    sys.stderr.write(_("WARNING: Deleting file {} as commanded with -r option.\nThis file won't be easily recovered.\n").format(self.__in_filename))
-                    os.remove(self.__in_filename)
-                        
+
                 return True
-        
-        return False
-    
-    def __create_complete_mkv(self):
-        if self.__ffmpeg_output:
-            ffmpeg_output_root=os.path.splitext(self.__ffmpeg_output)[0].replace(self.__ffmpeg_output_postfix,'')
-            mkv_output=ffmpeg_output_root+self.__output_postfix+'.mkv'
-            while os.path.isfile(mkv_output):
-                mkv_output = mkv_output.replace(self.__output_postfix, '_' + self.__output_postfix)
 
-            if not self.__avlang:
-                self.__avlang = self.__default_avlang
-                
-            cmd_line="mkvmerge --default-language {} -o \"{}\" \"{}\"".format(self.__avlang,mkv_output,self.__ffmpeg_output)
-            sub_files = self.__ext_sub_files + self.__int_sub_files
-            if sub_files:
-                for sub_file in sub_files:
-                    if sub_file in self.__slangs:
-                        slang = self.__slangs[sub_file]
-                        
-                    else:
-                        slang = self.__default_slang
-                        
-                    cmd_line+="  --language 0:{}".format(slang)
-                    self.__find_sub_charset(sub_file)
-                    if self.__sub_charsets[sub_file]:
-                        cmd_line+=" --sub-charset 0:{}".format(self.__sub_charsets[sub_file])
-                        
-                    cmd_line+=(" \"{}\" ".format(sub_file))
-                
-                
-            sys.stdout.write('> {}\n'.format(cmd_line))
-            exit_status=os.system(cmd_line)
-            if not exit_status:
-                #os.remove(self.__ffmpeg_output)
-                #self.__ffmpeg_output=None
-                return True        
-        
+            except subprocess.CalledProcessError as e:
+                _tqdm_write(f"Command failed with error: {e}", "bold_red")
+                if e.stderr:
+                    _tqdm_write(f"Standard Error: {e.stderr}", "red")
+
+            except FileNotFoundError:
+                _tqdm_write("Error: The command was not found. Please check the command name and path.", "bold_red")
+
+            except Exception as e:
+                _tqdm_write(f"An unexpected error occurred: {e}", "bold_red")
+
         return False
-    
-    def __find_sub_charset(self, filename):
-        cmd_output=os.popen("file -bi \"{}\" | sed -e 's/.*charset=//'".format(filename))
-        for line in cmd_output:
-            line=line.strip()
-            if line:
-                self.__sub_charsets[filename]=line
-        
-    def __get_crop_data(self):
-        crop_data=None
-        crop_list=[]
-        tmp_output_filename=os.path.splitext(self.__in_filename)[0] + '_tmp_' + random_string(10)  +'_autocrop.mkv'
-        input_duration=self.__in_duration
-        if input_duration:
-            ss_list=[input_duration/x for x in random.sample(range(1,100),5)] # Cheacking autocrop in 5 random sites in the video.
-            for ss in ss_list:
-                #cmd_in_file,cmd_output_error_file=os.popen4("ffmpeg -ss %d -i \"%s\" -t 1 -filter cropdetect -y \"%s\"" % (ss,self.__in_filename,tmp_output_filename))
-                cproc = subprocess.run(["ffmpeg", "-ss", str(ss), "-i", self.__in_filename, "-t", "1", "-filter", "cropdetect", "-y", tmp_output_filename], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True)
-                for line in cproc.stderr.split('\n'):
-                    line=line.strip()
-                    if ('cropdetect' in line) and ('=' in line):
-                        crop_list.append(line.split('=')[1])
-                        
-            os.remove(tmp_output_filename)            
-            crop_set=set(crop_list)
-            crop_mode_cont=0
-            for crop in crop_set:
-                if crop_list.count(crop) > crop_mode_cont:
-                    crop_data=crop
-                    crop_mode_cont=crop_list.count(crop)
-            
-        sys.stdout.write('{}\n'.format(crop_data))
-        self.__crop_data=crop_data
-        
-    def __purge_int_sub_files(self):
-        if self.__int_sub_files:
-            for sub_file in self.__int_sub_files:
-                print(_("Removing temporary file '{}'.").format(sub_file))
-                os.remove(sub_file)
-                
-    def clean(self):
-        print(_("Removing temporary file '{}'.").format(self.__ffmpeg_output))
-        os.remove(self.__ffmpeg_output)
-        self.__ffmpeg_output = None
-        self.__purge_int_sub_files()
-    
+
+
 class Reporter:
-    """Holds information about the transcoding process and elaborate a final report.
-    
-    """
+    """Holds information about the transcoding process and elaborates a final report."""
+
     def __init__(self):
-        self.__files_ok_counter=0
-        self.__files_with_error=[]
-        self.__ignored_files=[]
-        
+        self.__files_ok_counter = 0
+        self.__files_with_error = []
+        self.__ignored_files = []
+        self.__skipped_existing_files = []
+        self.__skipped_codec_files = []
+
     def count_file_ok(self):
-        self.__files_ok_counter+=1
-        
-    def add_file_with_errors(self,filename):
+        self.__files_ok_counter += 1
+
+    def add_file_with_errors(self, filename):
         self.__files_with_error.append(filename)
-        
-    def add_ignored_file(self,filename):
+
+    def add_ignored_file(self, filename):
         self.__ignored_files.append(filename)
-        
+
+    def add_skipped_existing_file(self, filename):
+        self.__skipped_existing_files.append(filename)
+
+    def add_skipped_codec_file(self, filename, codec):
+        self.__skipped_codec_files.append((filename, codec))
+
     def print_final_report(self):
-        """Print report after all transcoding is made.
-        """
-        print(_('\n==== Transcoding finished ===='))
+        """Print report after all transcoding is made."""
+        divider = colorize(75 * '=', "dim")
+        print('\n' + colorize('==== Transcoding finished ====', "bold_cyan"))
+
         if self.__ignored_files:
-            print (_('== There following files were ignored: =='))
+            print(colorize('== The following files were ignored (invalid video): ==', "yellow"))
             for filename in self.__ignored_files:
-                print('\t* {}'.format(filename))
-                
-            print(75*'=')
+                print('\t* {}'.format(colorize(filename, "yellow")))
+            print(divider)
             print('\n')
-            
+
+        if self.__skipped_existing_files:
+            print(colorize('== The following files were skipped (output already exists): ==', "dim"))
+            for filename in self.__skipped_existing_files:
+                print('\t* {}'.format(colorize(filename, "dim")))
+            print(divider)
+            print('\n')
+
+        if self.__skipped_codec_files:
+            print(colorize('== The following files were skipped (ignored video codec): ==', "dim"))
+            for filename, codec in self.__skipped_codec_files:
+                print('\t* {} [Codec: {}]'.format(colorize(filename, "dim"), colorize(codec, "yellow")))
+            print(divider)
+            print('\n')
+
         if self.__files_with_error:
-            print(_('== There were errors transcoding the files: =='))
+            print(colorize('== There were errors transcoding the files: ==', "bold_red"))
             for filename in self.__files_with_error:
-                print('\t* {}'.format(filename))
-                
-            print(75*'=')
+                print('\t* {}'.format(colorize(filename, "red")))
+            print(divider)
             print('\n')
-            
-        print(_('==== Final report ===='))
-        output = '\t {}'.format(self.__files_ok_counter)
-        if self.__files_ok_counter == 1:
-            output += _(' file')
 
-        else:
-            output += _(' files')
-            
-        output += _(' transcoded OK.\n')
-        output += '\t {:d}'.format(len(self.__files_with_error))
-                    
-        if len(self.__files_with_error) == 1:
-            output += _(' file')
+        print(colorize('==== Final report ====', "bold_cyan"))
 
-        else:
-            output += _(' files')
-            
-        output+=_(' with errors.\n')
-        
+        ok_count = self.__files_ok_counter
+        ok_label = ' file' if ok_count == 1 else ' files'
+        ok_line = f'\t {ok_count}{ok_label} transcoded OK.\n'
+        ok_style = "bold_green" if ok_count > 0 else None
+
+        exist_count = len(self.__skipped_existing_files)
+        exist_label = ' file' if exist_count == 1 else ' files'
+        exist_line = f'\t {exist_count:d}{exist_label} skipped (already existed).\n'
+        exist_style = "dim" if exist_count > 0 else None
+
+        codec_count = len(self.__skipped_codec_files)
+        codec_label = ' file' if codec_count == 1 else ' files'
+        codec_line = f'\t {codec_count:d}{codec_label} skipped (ignored codec).\n'
+        codec_style = "dim" if codec_count > 0 else None
+
+        err_count = len(self.__files_with_error)
+        err_label = ' file' if err_count == 1 else ' files'
+        err_line = f'\t {err_count:d}{err_label} with errors.\n'
+        err_style = "bold_red" if err_count > 0 else None
+
+        output = (
+            colorize(ok_line, ok_style)
+            + colorize(exist_line, exist_style)
+            + colorize(codec_line, codec_style)
+            + colorize(err_line, err_style)
+        )
+
         sys.stdout.write(output)
-            
-        print(75*'=')
+        print(divider)
         print('\n')
 
-## Functions
+
 def check_the_required_programs():
     if os.system("ffmpeg -h > /dev/null 2>&1"):
-        sys.stderr.write(_("ERROR: ffmpeg is not installed in your system.\nThis script can not work properly without it.\n\n"))
+        sys.stderr.write(
+            colorize(
+                "ERROR: ffmpeg is not installed in your system.\nThis script can not work properly without it.\n\n",
+                "bold_red",
+                stream=sys.stderr,
+            )
+        )
         exit()
-        
-    if os.system("mkvmerge -h > /dev/null"):
-        sys.stderr.write(_("ERROR: mkvtoolnix is not installed in your system.\nThis script can not work properly without it.\n\n"))
-        exit()
-        
+
+
 def print_duration(seconds):
-    output=''
-    seconds_per_minute=60
-    seconds_per_hour=60*seconds_per_minute
-    seconds_per_day=24*seconds_per_hour
-    
-    days=int(seconds/seconds_per_day)
-    hours=int((seconds % seconds_per_day)/seconds_per_hour)
-    minutes=int((seconds % seconds_per_hour)/seconds_per_minute)
-    seconds=seconds%60
-    
+    output = ''
+    seconds_per_minute = 60
+    seconds_per_hour = 60 * seconds_per_minute
+    seconds_per_day = 24 * seconds_per_hour
+
+    days = int(seconds / seconds_per_day)
+    hours = int((seconds % seconds_per_day) / seconds_per_hour)
+    minutes = int((seconds % seconds_per_hour) / seconds_per_minute)
+    seconds = seconds % 60
+
     if days:
-        #output+=('%d' % (days))
-        output+=('{:d}'.format(days))
-        if days==1:
-            output+=_(' day ')
-            
-        else:
-            output+=_(' days ')
-            
+        output += '{:d}'.format(days)
+        output += ' day ' if days == 1 else ' days '
+
     if hours:
-        #output+=('%2d' % (hours))
-        output+=('{:2d}'.format(hours))
-        if hours==1:
-            output+=_(' hour ')
-            
-        else:
-            output+=_(' hours ')
-            
+        output += '{:2d}'.format(hours)
+        output += ' hour ' if hours == 1 else ' hours '
+
     if minutes:
-        #output+=('%2d' % (minutes))
-        output+=('{:2d}'.format(minutes))
-        if minutes==1:
-            output+=_(' minute ')
-            
-        else:
-            output+=_(' minutes ')
-            
+        output += '{:2d}'.format(minutes)
+        output += ' minute ' if minutes == 1 else ' minutes '
+
     if seconds:
-        #output+=('%4.2f' % (seconds))
-        output+=('{:4.2f}'.format(seconds))
-        if seconds==1:
-            output+=_(' second ')
-            
-        else:
-            output+=_(' seconds ')
-                
+        output += '{:4.2f}'.format(seconds)
+        output += ' second ' if seconds == 1 else ' seconds '
+
     return output.strip()
 
-    
-def ass2srt(in_filename):
-    out_filename=os.path.splitext(in_filename)[0]+'.srt'
-    in_file=open(in_filename,'r')
-    out_file=open(out_filename,'w')
-    dialog_counter=0
-    for line in in_file:
-        dialog=''
-        line=line.strip()
-        if line[:9] == 'Dialogue:':
-            dialog_counter+=1
-            fields=line[10:].split(',')
-            ftime=line[10:].split(',')[1]
-            ltime=line[10:].split(',')[2]
-            for sentence in fields[3:]:
-                dialog+=(sentence+',')
-                
-            dialog=dialog.rstrip(',')
-            ftime_hour,ftime_min,ftime_seconds=ftime.split(':')
-            ftime_hour,ftime_min=int(ftime_hour),int(ftime_min)
-            ftime_seconds,ftime_mseconds=ftime_seconds.split('.')
-            ftime_seconds,ftime_mseconds=int(ftime_seconds),int(ftime_mseconds)*10
-
-            ltime_hour,ltime_min,ltime_seconds=ltime.split(':')
-            ltime_hour,ltime_min=int(ltime_hour),int(ltime_min)
-            ltime_seconds,ltime_mseconds=ltime_seconds.split('.')
-            ltime_seconds,ltime_mseconds=int(ltime_seconds),int(ltime_mseconds)*10
-            
-            output_line="{:d}\n{:02d}:{:02d}:{:02d},{:03d} --> {:02d}:{:02d}:{:02d},{:03d}\n{}\n\n".format(dialog_counter,ftime_hour,ftime_min,ftime_seconds,ftime_mseconds,ltime_hour,ltime_min,ltime_seconds,ltime_mseconds,dialog)
-            out_file.write(output_line)
-            
-    
-    in_file.close()
-    out_file.close()
-    
-    return out_filename
 
 def dstring2dint(duration_string):
-    hours,minutes,seconds=duration_string.split(':')
-    hours,minutes,seconds=int(hours),int(minutes),int(round(float(seconds)))
-    duration_seconds=3600*hours+60*minutes+seconds
+    hours, minutes, seconds = duration_string.split(':')
+    hours, minutes, seconds = int(hours), int(minutes), int(round(float(seconds)))
+    duration_seconds = 3600 * hours + 60 * minutes + seconds
     return duration_seconds
 
-def random_string(length = 10):
+
+def random_string(length=10):
     rand_string = ''
     for letter in random.sample(string.ascii_lowercase + string.ascii_uppercase + string.digits, length):
         rand_string += letter
-
     return rand_string
 
+
 def run_script():
-    """Function to be called to actually run the script.
-    """
+    """Function to be called to actually run the script."""
     check_the_required_programs()
-    initial_time=time.time()
-    parser=argparse.ArgumentParser(description=_("This program transcode video files to H264 and AAC in MKV format. Subtitles, if present, are automatically detected and soft subbed into the corresponding output files."), add_help=False)
-    parser.add_argument('video', nargs='+', help=_('Input video file(s).'))
-    parser.add_argument('-h','--help', action='help', help=_("Show this help message and exit."))
-    parser.add_argument('-p', '--preset', default='medium', help=_('X264 preset [default: %(default)s].'))
-    parser.add_argument('-q','--crf', type=int, default=23, help=_('CRF value [default: %(default)s]. Determines the output video quality. Smaller values gives better qualities and bigger file sizes, bigger values result in less quality and smaller file sizes. CRF values should be in the range of 0 to 51. 0 is lossless (and with the biggest file size), 51 is worst possible quality (with the smallest file size) and 18 is visually lossless. Default value results in a nice quality/size ratio.'))
-    parser.add_argument('-r', '--replace-original-video-file', action='store_true', default=False, dest='replace', help=_('If set then original video files will be erased after transcoding. WARNING: deleted files can not be easily recovered!'))
-    parser.add_argument('-l','--avlang', default='eng', help=_('Default audio language for MKV files obtained (used only if the original stream languages fail to be determined) [default: %(default)s].'))
-    parser.add_argument('-L', '--slang', default='spa', help=_('Default subtitle language of soft-subbed subtitles (only used if original subtitle languages fail to be determined) [default: %(default)s].'))
-    parser.add_argument('-x', '--filename-postfix', default='_h264', help=_('Postfix to be added to newly created H.264 video files [default: %(default)s].'))
-    parser.add_argument('-t', '--threads', type=int, default=0, help=_('Indicates the number of processor cores the script will use. 0 indicates to use as many as possible [default: %(default)s].'))
-    parser.add_argument('-c', '--auto-crop', action='store_true', default=False, help=_('Turn on autocrop function. WARNING: Use with caution as some video files has variable width horizontal (and vertical) black bars, in those cases you will probably lose data.')) 
-    parser.add_argument('-v', '--version', action='version', version='3.2.6', help=_("Show program's version number and exit.")) # I need to use this explicit help message here (together with setting add_help=False when creating the parser) to be able to proper translate the version help message (when required). All other messages are translated OK, but not this one. With this edit now everything is OK.
-    
-    args=parser.parse_args()
+    initial_time = time.time()
+    parser = argparse.ArgumentParser(
+        description=(
+            "A wrapper script to transcode video files to H264 in MKV format, using ffmpeg. "
+            "Audio may be transcoded to aac (with optional loudness normalization) or copied (passthrough). "
+            "All internal subtitles are copied. Metadata is preserved."
+        )
+    )
+    parser.add_argument('video', nargs='+', help='Input video file(s).')
+    parser.add_argument(
+        '-p', '--preset',
+        default='slow',
+        choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"],
+        help='x264 preset [default: %(default)s].',
+    )
+    parser.add_argument(
+        '-q', '--crf',
+        type=int,
+        default=21,
+        help=(
+            'CRF value [default: %(default)s]. Determines the output video quality. '
+            'Smaller values gives better qualities and bigger file sizes, bigger values result in less quality '
+            'and smaller file sizes. Default value results in a nice quality/size ratio. '
+            'CRF values should be in the range of 0 to 51.'
+        ),
+    )
+    parser.add_argument(
+        '-a', '--audio-codec',
+        choices=["aac", "copy"],
+        default='aac',
+        help=(
+            'Output audio codec. You may transcode all input audio streams into aac '
+            '(preserving their channels), or copy the input streams as they are [default: %(default)s].'
+        ),
+    )
+    parser.add_argument(
+        '-b', '--aac_audio_bitrate_per_channel',
+        type=int,
+        default=96,
+        help=(
+            'AAC audio bitrate per channel (in kb/s) [default: %(default)s]. '
+            'Ignored if audio codec not aac. Maximum audio bitrate is determined by the audio stream with more channels.'
+        ),
+    )
+    parser.add_argument(
+        '-n', '--normalize-audio',
+        action='store_true',
+        default=False,
+        help=(
+            'Normalize audio loudness using FFmpeg loudnorm filter (I=-16 LUFS, TP=-1.5 dBTP, LRA=11 LU) '
+            '[default: %(default)s]. Only applies when --audio-codec is aac.'
+        ),
+    )
+    parser.add_argument(
+        '-x', '--filename-postfix',
+        default='_h264',
+        help='Postfix to be added to newly created H.264 video files [default: %(default)s].',
+    )
+    parser.add_argument(
+        '-t', '--threads',
+        type=int,
+        default=0,
+        help=(
+            'Indicates the number of processor cores the script will use. 0 indicates to use as many as possible, '
+            'or current libx264 library defaults [default: %(default)s]. ffmpeg may or may not respect this.'
+        ),
+    )
+    parser.add_argument(
+        '-s', '--skip-codecs',
+        type=lambda s: s.split(','),
+        default=[],
+        help='Comma-separated list of video codecs to skip (e.g., hevc,h264). Files matching these codecs will not be transcoded.',
+    )
+    parser.add_argument(
+        '-v', '--version',
+        action='version',
+        version='5.1.0',
+        help="Show program's version number and exit.",
+    )
+
+    args = parser.parse_args()
 
     if args.crf < 0 or args.crf > 51:
-        parser.error(_('CRF values should be in the range of 0 to 51.'))
-        
+        parser.error('CRF values should be in the range of 0 to 51.')
+
     if args.threads < 0:
-        parser.error(_('The number of threads must be 0 or positive.'))
+        parser.error('The number of threads must be 0 or positive.')
 
-    known_presets = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"]
-    if args.preset not in known_presets:
-        parser.error(_('Unknown preset "{}".\nValid values are:\n\t{}\n').format(args.preset, '\n\t'.join(known_presets)))
+    reporter = Reporter()
 
-    reporter=Reporter()
-    file_counter=0
+    # Pre-scan input files to validate, filter skips, and compute total integer duration
+    queue = []
+    total_duration = 0
+    all_durations_known = True
+
     for filename in args.video:
-        file_counter+=1        
-        print(_('\n==== Transcoding file {:d}/{:d} ====').format(file_counter,len(args.video)))
-        video=Video(filename)
+        video = Video(filename)
         if not video.is_ok():
-            sys.stderr.write(_("File {} is not a proper video file.\n").format(filename))
+            print(colorize(f"File '{filename}' is not a proper video file.", "yellow"))
             reporter.add_ignored_file(filename)
             continue
-        
-        video.set_transcoding_options(args.preset, args.crf, args.replace, args.avlang, args.slang, args.filename_postfix, args.threads, args.auto_crop)
-        if video.transcode():
-            reporter.count_file_ok()
-            
-        else:
-            reporter.add_file_with_errors(filename)
 
-        video.clean() # Always clean, not only in success, please...
-            
-        print(75*'=')
-            
+        current_codec = video.get_video_codec()
+        if current_codec in args.skip_codecs:
+            print(colorize(f"Skipping: Video '{filename}' uses an ignored codec ({current_codec}).", "dim"))
+            reporter.add_skipped_codec_file(filename, current_codec)
+            continue
+
+        output_path = video.get_output_filename(args.filename_postfix)
+        if os.path.exists(output_path):
+            print(colorize(f"Skipping: Output file for '{filename}' already exists.", "dim"))
+            reporter.add_skipped_existing_file(filename)
+            continue
+
+        duration = video.get_duration_seconds()
+        if duration is None:
+            all_durations_known = False
+        else:
+            total_duration += int(math.ceil(duration))
+
+        queue.append((filename, video, duration))
+
+    if queue:
+        total_target = total_duration if (all_durations_known and total_duration > 0) else None
+        with tqdm(
+            total=total_target,
+            desc="Total progress",
+            unit="s",
+            position=0,
+            dynamic_ncols=True,
+            leave=True,
+            colour="cyan",
+            bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}s [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
+        ) as total_pbar:
+            for idx, (filename, video, duration) in enumerate(queue, start=1):
+                total_pbar.set_postfix_str(f"file {idx}/{len(queue)}", refresh=False)
+
+                video.set_transcoding_options(
+                    args.preset,
+                    str(args.crf),
+                    args.audio_codec,
+                    args.aac_audio_bitrate_per_channel,
+                    args.filename_postfix,
+                    args.threads,
+                    args.normalize_audio,
+                )
+
+                status = video.transcode(
+                    bar_position=1,
+                    total_pbar=total_pbar,
+                    known_duration=duration,
+                )
+
+                if status is True:
+                    reporter.count_file_ok()
+                    _tqdm_write(f"Done: '{filename}'", "bold_green")
+                elif status == "exists":
+                    _tqdm_write(f"Skipping: Output file for '{filename}' already exists.", "dim")
+                    reporter.add_skipped_existing_file(filename)
+                else:
+                    reporter.add_file_with_errors(filename)
+
     reporter.print_final_report()
-        
-    final_time=time.time()
-    
-    print(_('Work finished in {}.').format(print_duration(final_time-initial_time)))
-    print(_('Exiting OK.'))
-    
+
+    final_time = time.time()
+
+    print('Work finished in {}.'.format(colorize(print_duration(final_time - initial_time), "bold_cyan")))
+    print(colorize('Exiting OK.', "bold_green"))
+
+
 ## Running the script
 if __name__ == "__main__":
     run_script()
