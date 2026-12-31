@@ -6,6 +6,14 @@ Video stream is transcoded to H264 using the `libx264` encoder in 8-bit `yuv420p
 
 Optionally, when transcoding HDR sources to SDR, you can enable tone mapping with `-m` / `--tonemap`. This applies FFmpeg's `zscale` and `hable` tone mapping filter chain (`zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`) and tags the output stream as BT.709 (`-color_primaries bt709 -color_trc bt709 -colorspace bt709`). Note that `zscale` requires FFmpeg built with `libzimg`.
 
+Optionally, you can resize videos to `1080p` or `720p` using `-r` / `--resolution` (defaults to `none`, keeping original dimensions). Aspect ratio is preserved and output width is kept even (`-2`) for `yuv420p` compatibility. The script probes the input height via `ffprobe` and automatically selects scaling flags based on direction:
+* **Downscaling (`input_h > target_h`):** Uses `flags=lanczos` for sharp downsampling.
+* **Upscaling (`input_h < target_h`):** Uses `flags=spline` for smoother interpolation with fewer ringing artifacts.
+* **Same height (`input_h == target_h`):** Skips the scale filter.
+* **Unknown height:** Falls back to `flags=lanczos`.
+
+When both `--tonemap` and `--resolution` are used, the filters are chained together into a single `-vf` argument. If you encode the same source at multiple resolutions, pass distinct `-x` / `--filename-postfix` values (e.g., `_1080p_h264`, `_720p_h264`) so subsequent runs are not skipped as already existing.
+
 ## Audio
 All audio streams are either transcoded to AAC, using native FFmpeg aac encoder, or copied as they are, depending on the `--audio-codec` option. Language, and other audio metadata is preserved.
 
@@ -77,6 +85,8 @@ Just do:
                         --audio-codec is aac.
   -m, --tonemap         Apply HDR-to-SDR tone mapping using FFmpeg zscale and hable tonemap filters, converting output to BT.709 [default: False]. Requires FFmpeg
                         built with libzimg.
+  -r, --resolution {1080p,720p,none}
+                        Target output resolution height while preserving aspect ratio [default: none]. Uses lanczos when downscaling and spline when upscaling.
   -x, --filename-postfix FILENAME_POSTFIX
                         Postfix to be added to newly created H.264 video files [default: _h264].
   -t, --threads THREADS
