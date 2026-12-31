@@ -3,7 +3,8 @@
 ## A wrapper script to transcode video files to H264 in MKV format, using
 ## ffmpeg. Audio may be transcoded to aac (with optional loudness normalization)
 ## or copied (passthrough). Optional HDR-to-SDR tone mapping is supported via
-## zscale/tonemap. Uses tqdm to display live overall (duration-based) and
+## zscale/tonemap. Optional resizing (1080p/720p/none) with direction-aware
+## scaling flags. Uses tqdm to display live overall (duration-based) and
 ## per-file transcoding progress, with ANSI terminal coloring.
 ##
 ## Amaury Pupo Merino
@@ -156,6 +157,39 @@ class Video:
             _tqdm_write(f"Error fetching video codec: {e}", "bold_red")
             return None
 
+    def get_video_height(self):
+        """Get the pixel height of the first video stream using ffprobe."""
+        if not self.__in_ok:
+            return None
+
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=height",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    self.__in_filename,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            val = result.stdout.strip()
+            if val and val != "N/A":
+                height = int(val)
+                if height > 0:
+                    return height
+        except Exception:
+            pass
+
+        return None
+
     def get_duration_seconds(self):
         """Get the input video duration in seconds using ffprobe."""
         if not self.__in_ok:
@@ -254,6 +288,7 @@ class Video:
         threads,
         normalize_audio=False,
         tonemap=False,
+        resolution="none",
     ):
         if self.__in_ok:
             self.__preset = preset
@@ -261,6 +296,7 @@ class Video:
             self.__audio_codec = audio_codec
             self.__normalize_audio = normalize_audio
             self.__tonemap = tonemap
+            self.__resolution = resolution
             self.__max_audio_channels = self.__get_max_audio_channels()
             self.__aac_audio_bitrate = str(self.__max_audio_channels * aac_audio_bitrate_per_channel) + 'k'
             self.__ffmpeg_output_ext = '.mkv'
@@ -268,6 +304,38 @@ class Video:
             self.__ffmpeg_output = os.path.splitext(self.__in_filename)[0] + self.__output_postfix + self.__ffmpeg_output_ext
             self.__threads = threads
             self.__transcoding_options_set = True
+
+    def _build_scale_filter(self):
+        """Return an ffmpeg scale filter string and log message for the target resolution."""
+        resolution_heights = {
+            "1080p": 1080,
+            "720p": 720,
+        }
+        if self.__resolution not in resolution_heights:
+            return None, None
+
+        target_h = resolution_heights[self.__resolution]
+        input_h = self.get_video_height()
+
+        if input_h is None:
+            return (
+                f"scale=-2:{target_h}:flags=lanczos",
+                f"INFO: Could not determine input height for '{self.__in_filename}'; using lanczos to {self.__resolution}.",
+            )
+
+        if input_h > target_h:
+            return (
+                f"scale=-2:{target_h}:flags=lanczos",
+                f"INFO: Downscaling '{self.__in_filename}' ({input_h}p -> {self.__resolution}) with lanczos.",
+            )
+
+        if input_h < target_h:
+            return (
+                f"scale=-2:{target_h}:flags=spline",
+                f"INFO: Upscaling '{self.__in_filename}' ({input_h}p -> {self.__resolution}) with spline.",
+            )
+
+        return None, f"INFO: '{self.__in_filename}' is already {self.__resolution}; skipping scale filter."
 
     def transcode(self, bar_position=1, total_pbar=None, known_duration=None):
         if self.__transcoding_options_set:
@@ -293,6 +361,8 @@ class Video:
                 "yuv420p",
             ]
 
+            vf_filters = []
+
             if self.__tonemap:
                 tonemap_filter = (
                     "zscale=t=linear:npl=100,"
@@ -302,9 +372,8 @@ class Video:
                     "zscale=t=bt709:m=bt709:r=tv,"
                     "format=yuv420p"
                 )
+                vf_filters.append(tonemap_filter)
                 cmd_line_list += [
-                    "-vf",
-                    tonemap_filter,
                     "-color_primaries",
                     "bt709",
                     "-color_trc",
@@ -312,6 +381,15 @@ class Video:
                     "-colorspace",
                     "bt709",
                 ]
+
+            scale_filter, scale_msg = self._build_scale_filter()
+            if scale_msg:
+                _tqdm_write(scale_msg, "dim" if scale_filter is None else "cyan")
+            if scale_filter:
+                vf_filters.append(scale_filter)
+
+            if vf_filters:
+                cmd_line_list += ["-vf", ",".join(vf_filters)]
 
             if self.__audio_codec == "copy":
                 if self.__normalize_audio:
@@ -582,6 +660,7 @@ def run_script():
             "A wrapper script to transcode video files to H264 in MKV format, using ffmpeg. "
             "Audio may be transcoded to aac (with optional loudness normalization) or copied (passthrough). "
             "Optional HDR-to-SDR tone mapping is available via zscale/tonemap. "
+            "Optional resizing to 1080p or 720p automatically selects scaling flags for downscaling or upscaling. "
             "All internal subtitles are copied. Metadata is preserved."
         )
     )
@@ -640,6 +719,15 @@ def run_script():
         ),
     )
     parser.add_argument(
+        '-r', '--resolution',
+        choices=["1080p", "720p", "none"],
+        default='none',
+        help=(
+            'Target output resolution height while preserving aspect ratio '
+            '[default: %(default)s]. Uses lanczos when downscaling and spline when upscaling.'
+        ),
+    )
+    parser.add_argument(
         '-x', '--filename-postfix',
         default='_h264',
         help='Postfix to be added to newly created H.264 video files [default: %(default)s].',
@@ -662,7 +750,7 @@ def run_script():
     parser.add_argument(
         '-v', '--version',
         action='version',
-        version='4.0.0',
+        version='4.1.0',
         help="Show program's version number and exit.",
     )
 
@@ -732,6 +820,7 @@ def run_script():
                     args.threads,
                     args.normalize_audio,
                     args.tonemap,
+                    args.resolution,
                 )
 
                 status = video.transcode(
